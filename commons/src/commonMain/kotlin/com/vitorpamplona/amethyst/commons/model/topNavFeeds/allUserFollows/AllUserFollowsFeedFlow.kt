@@ -43,13 +43,13 @@ class AllUserFollowsFeedFlow(
         if (allFollows != null) {
             if (proxyRelays.isEmpty()) {
                 AllUserFollowsByOutboxTopNavFilter(
-                    authors = allFollows.authors,
+                    authors = allFollows.authorsPlusMe,
                     defaultRelays = followsRelays,
                     blockedRelays = blockedRelays,
                 )
             } else {
                 AllUserFollowsByProxyTopNavFilter(
-                    authors = allFollows.authors,
+                    authors = allFollows.authorsPlusMe,
                     proxyRelays = proxyRelays,
                 )
             }

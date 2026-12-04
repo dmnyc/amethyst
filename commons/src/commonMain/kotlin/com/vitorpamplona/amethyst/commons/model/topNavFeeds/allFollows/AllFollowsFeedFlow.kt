@@ -43,7 +43,7 @@ class AllFollowsFeedFlow(
         if (allFollows != null) {
             if (proxyRelays.isEmpty()) {
                 AllFollowsByOutboxTopNavFilter(
-                    authors = allFollows.authors,
+                    authors = allFollows.authorsPlusMe,
                     hashtags = allFollows.hashtags,
                     geotags = allFollows.geotags,
                     communities = allFollows.communities,
@@ -52,7 +52,7 @@ class AllFollowsFeedFlow(
                 )
             } else {
                 AllFollowsByProxyTopNavFilter(
-                    authors = allFollows.authors,
+                    authors = allFollows.authorsPlusMe,
                     hashtags = allFollows.hashtags,
                     geotags = allFollows.geotags,
                     communities = allFollows.communities,
