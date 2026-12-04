@@ -239,6 +239,7 @@ import com.vitorpamplona.amethyst.commons.util.customEmojiUrlOrNull
 import com.vitorpamplona.amethyst.commons.util.showAmount
 import com.vitorpamplona.amethyst.commons.util.showCount
 import com.vitorpamplona.amethyst.commons.viewmodels.AccountViewModel
+import com.vitorpamplona.amethyst.commons.viewmodels.PendingReaction
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip10Notes.BaseThreadedEvent
 import com.vitorpamplona.quartz.nip10Notes.TextNoteEvent
@@ -1123,16 +1124,57 @@ fun LikeReaction(
 }
 
 @Composable
+private fun observePendingReaction(
+    baseNote: Note,
+    accountViewModel: AccountViewModel,
+): State<PendingReaction?> {
+    val flow = remember(baseNote.idHex, accountViewModel) { accountViewModel.pendingReactionFor(baseNote.idHex) }
+    return flow.collectAsStateWithLifecycle(initialValue = accountViewModel.pendingReactions.value[baseNote.idHex])
+}
+
+internal fun resolveDisplayedReaction(
+    currentReactions: List<String>,
+    pending: PendingReaction?,
+): String? =
+    when {
+        pending == null -> currentReactions.firstOrNull()
+        pending.isRemoving -> currentReactions.firstOrNull { it != pending.reaction }
+        else -> pending.reaction
+    }
+
+internal fun resolveDisplayedReactionCount(
+    currentCount: Int,
+    hasPendingReactionInCache: Boolean,
+    pending: PendingReaction?,
+): Int {
+    if (pending == null) return currentCount
+    val alreadyReflected = if (pending.isRemoving) !hasPendingReactionInCache else hasPendingReactionInCache
+    return if (alreadyReflected) {
+        currentCount
+    } else {
+        (currentCount + pending.countDelta).coerceAtLeast(0)
+    }
+}
+
+@Composable
 fun ObserveLikeIcon(
     baseNote: Note,
     accountViewModel: AccountViewModel,
     inner: @Composable (String?) -> Unit,
 ) {
     val reactionsState by observeNoteReactions(baseNote, accountViewModel)
+    val pending by observePendingReaction(baseNote, accountViewModel)
 
     // A plain lookup, so it is read in composition: starting from null made every liked note draw an
     // empty heart for a frame and then crossfade to the liked one each time it scrolled in.
-    val reactionType = remember(reactionsState) { accountViewModel.loadReactionTo(reactionsState?.note ?: baseNote) }
+    val reactionType =
+        remember(reactionsState, pending) {
+            val note = reactionsState?.note ?: baseNote
+            resolveDisplayedReaction(
+                currentReactions = note.allReactionsByAuthor(accountViewModel.userProfile()),
+                pending = pending,
+            )
+        }
 
     inner(reactionType)
 }
@@ -1187,8 +1229,28 @@ fun ObserveLikeText(
     inner: @Composable (Int) -> Unit,
 ) {
     val reactionCount by observeNoteReactionCount(baseNote, accountViewModel)
+    val pending by observePendingReaction(baseNote, accountViewModel)
+    // Remember when a pending reaction just cleared so we read the live count immediately
+    // instead of letting observeNoteReactionCount's 200ms sample briefly flash the old total.
+    var hadPending by remember(baseNote) { mutableStateOf(false) }
+    if (pending != null) {
+        hadPending = true
+    }
 
-    inner(reactionCount)
+    val displayCount =
+        remember(reactionCount, pending) {
+            val count = if (pending != null || hadPending) baseNote.countReactions() else reactionCount
+            if (pending == null && hadPending && count == reactionCount) {
+                hadPending = false
+            }
+            resolveDisplayedReactionCount(
+                currentCount = count,
+                hasPendingReactionInCache = pending != null && baseNote.hasReacted(accountViewModel.userProfile(), pending!!.reaction),
+                pending = pending,
+            )
+        }
+
+    inner(displayCount)
 }
 
 private fun likeClick(
@@ -1877,7 +1939,15 @@ fun ReactionChoicePopup(
     val iconSizePx = with(LocalDensity.current) { -iconSize.toPx().toInt() }
 
     val reactions by accountViewModel.reactionChoicesFlow().collectAsStateWithLifecycle()
-    val toRemove = remember { baseNote.allReactionsByAuthor(accountViewModel.userProfile()).toImmutableSet() }
+    val pending by observePendingReaction(baseNote, accountViewModel)
+    val toRemove =
+        remember(baseNote, pending) {
+            val current = baseNote.allReactionsByAuthor(accountViewModel.userProfile()).toMutableSet()
+            pending?.let {
+                if (it.isRemoving) current.remove(it.reaction) else current.add(it.reaction)
+            }
+            current.toImmutableSet()
+        }
 
     Popup(
         alignment = Alignment.BottomCenter,

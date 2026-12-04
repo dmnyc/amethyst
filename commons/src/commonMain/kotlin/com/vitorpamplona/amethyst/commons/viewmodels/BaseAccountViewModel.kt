@@ -209,6 +209,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.combineTransform
@@ -222,8 +223,11 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * How long the navigation pickers wait for the toggles to stop before publishing. Long enough that a
@@ -558,52 +562,117 @@ open class BaseAccountViewModel(
 
     fun userProfile(): User = account.userProfile()
 
+    @OptIn(ExperimentalAtomicApi::class)
+    private val pendingReactionTokens = AtomicLong(0L)
+
+    private val _pendingReactions = MutableStateFlow<Map<HexKey, PendingReaction>>(emptyMap())
+
+    /**
+     * In-flight reactions keyed by target note id. Populated synchronously on tap so the UI
+     * reflects the reaction immediately while a remote signer (NIP-46/NIP-55) signs, and cleared
+     * once the signed event is consumed into local cache (or rolled back if signing fails).
+     */
+    val pendingReactions: StateFlow<Map<HexKey, PendingReaction>> = _pendingReactions.asStateFlow()
+
+    fun pendingReactionFor(noteId: HexKey): Flow<PendingReaction?> = pendingReactions.map { it[noteId] }.distinctUntilChanged()
+
+    private fun clearPendingReaction(
+        noteId: HexKey,
+        token: Long,
+    ) {
+        _pendingReactions.update { current ->
+            if (current[noteId]?.token == token) current - noteId else current
+        }
+    }
+
+    @OptIn(ExperimentalAtomicApi::class)
     fun reactToOrDelete(
         note: Note,
         reaction: String,
     ) {
+        if (!account.isWriteable()) return
+
+        // Avoid firing duplicate signing requests if the same reaction is already in flight.
+        val existingPending = _pendingReactions.value[note.idHex]
+        if (existingPending != null && existingPending.reaction == reaction) return
+
         // A room's message is reacted to inside the room, and tapping again retracts the reaction
         // there; anything else would name the message outside it.
         note.roomFor(account)?.let { room ->
+            val mine = note.reactionsOfAuthorLike(userProfile(), reaction)
+            val isRemoving = mine.isNotEmpty()
+            val token = pendingReactionTokens.addAndFetch(1L)
+            _pendingReactions.update {
+                it + (note.idHex to PendingReaction(reaction, isRemoving, if (isRemoving) -mine.size else 1, token))
+            }
             launchSigner {
-                val mine = note.reactionsOfAuthorLike(userProfile(), reaction)
-                if (mine.isNotEmpty()) room.delete(account, mine) else room.react(account, note, reaction, notices)
+                try {
+                    val currentMine = note.reactionsOfAuthorLike(userProfile(), reaction)
+                    if (currentMine.isNotEmpty()) room.delete(account, currentMine) else room.react(account, note, reaction, notices)
+                } finally {
+                    clearPendingReaction(note.idHex, token)
+                }
             }
             return
         }
 
-        launchSigner {
-            val currentReactions = note.allReactionsOfContentByAuthor(userProfile(), reaction)
-            if (currentReactions.isNotEmpty()) {
-                // Gift-wrapped reactions are retracted with a gift-wrapped
-                // deletion to the same participants — a public NIP-09 would
-                // e-tag the private rumor id onto public relays.
-                val (privateRumors, publicReactions) = currentReactions.partition { it.isPrivateRumor() }
-                if (publicReactions.isNotEmpty()) {
-                    account.delete(publicReactions)
-                }
-                if (privateRumors.isNotEmpty()) {
-                    account.deletePrivately(privateRumors, note)
-                }
-            } else {
-                val minesReactions = account.powDifficultyFor(ReactionEvent.KIND) != null
-                if (!minesReactions && settings.useTrackedBroadcasts() && note.event !is NIP17Group && !note.isPrivateRumor()) {
-                    // Tracked broadcasting with progress feedback
-                    account.createReactionEvent(note, reaction)?.let { (event, relays) ->
-                        broadcastTracker.trackBroadcast(
-                            event = event,
-                            relays = relays,
-                            client = account.client,
-                        )
+        val minesReactions =
+            note.event !is NIP17Group &&
+                !note.isPrivateRumor() &&
+                account.powDifficultyFor(ReactionEvent.KIND) != null
 
-                        account.consumeReactionEvent(event)
+        // When PoW mining is enabled, a second tap cancels the mining job instead of toggling,
+        // and the mining queue shows its own progress banner.
+        val pendingToken =
+            if (minesReactions) {
+                null
+            } else {
+                val existing = note.allReactionsOfContentByAuthor(userProfile(), reaction)
+                val isRemoving = existing.isNotEmpty()
+                val token = pendingReactionTokens.addAndFetch(1L)
+                _pendingReactions.update {
+                    it + (note.idHex to PendingReaction(reaction, isRemoving, if (isRemoving) -existing.size else 1, token))
+                }
+                token
+            }
+
+        launchSigner {
+            try {
+                val currentReactions = note.allReactionsOfContentByAuthor(userProfile(), reaction)
+                if (currentReactions.isNotEmpty()) {
+                    // Gift-wrapped reactions are retracted with a gift-wrapped
+                    // deletion to the same participants — a public NIP-09 would
+                    // e-tag the private rumor id onto public relays.
+                    val (privateRumors, publicReactions) = currentReactions.partition { it.isPrivateRumor() }
+                    if (publicReactions.isNotEmpty()) {
+                        account.delete(publicReactions)
+                    }
+                    if (privateRumors.isNotEmpty()) {
+                        account.deletePrivately(privateRumors, note)
                     }
                 } else {
-                    // Fire-and-forget (original behavior). When PoW mining is
-                    // on for reactions this path also routes through the
-                    // mining queue, which has its own progress banner.
-                    account.reactTo(note, reaction)
+                    if (!minesReactions && settings.useTrackedBroadcasts() && note.event !is NIP17Group && !note.isPrivateRumor()) {
+                        // Consume optimistically before waiting on relay OKs so the UI updates
+                        // immediately instead of stalling until every relay responds or times out.
+                        account.createReactionEvent(note, reaction)?.let { (event, relays) ->
+                            account.consumeReactionEvent(event)
+                            if (pendingToken != null) clearPendingReaction(note.idHex, pendingToken)
+
+                            broadcastTracker.trackBroadcast(
+                                event = event,
+                                relays = relays,
+                                client = account.client,
+                            )
+                        }
+                    } else {
+                        // Fire-and-forget (original behavior). When PoW mining is
+                        // on for reactions this path also routes through the
+                        // mining queue, which has its own progress banner.
+                        account.reactTo(note, reaction)
+                    }
                 }
+            } finally {
+                if (pendingToken != null) clearPendingReaction(note.idHex, pendingToken)
             }
         }
     }
@@ -1775,12 +1844,12 @@ open class BaseAccountViewModel(
     ) = launchSigner {
         if (settings.useTrackedBroadcasts()) {
             createTracked()?.let { (event, relays) ->
+                consumeTracked(event)
                 broadcastTracker.trackBroadcast(
                     event = event,
                     relays = relays,
                     client = account.client,
                 )
-                consumeTracked(event)
             }
         } else {
             direct()
@@ -3364,4 +3433,12 @@ open class BaseAccountViewModel(
 @Immutable data class LoadedBechLink(
     val baseNote: Note?,
     val nip19: Nip19Parser.ParseReturn,
+)
+
+@Immutable
+data class PendingReaction(
+    val reaction: String,
+    val isRemoving: Boolean,
+    val countDelta: Int,
+    val token: Long,
 )
