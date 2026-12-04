@@ -83,6 +83,7 @@ import com.vitorpamplona.amethyst.commons.resources.dock_show_over_screen
 import com.vitorpamplona.amethyst.commons.resources.dock_unpin_screen
 import com.vitorpamplona.amethyst.commons.ui.components.HoverTooltip
 import com.vitorpamplona.amethyst.commons.ui.components.IconButton
+import com.vitorpamplona.amethyst.commons.ui.navigation.bottombars.NavItemIcon
 import com.vitorpamplona.amethyst.commons.ui.stringRes
 import com.vitorpamplona.amethyst.commons.viewmodels.AccountViewModel
 import org.jetbrains.compose.resources.StringResource
@@ -121,7 +122,7 @@ internal fun PanelHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (tabs.size <= 1) {
-            Icon(symbol = spec.icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = colors.onBackground)
+            NavItemIcon(symbol = spec.icon, imageVector = spec.imageVector, contentDescription = null, modifier = Modifier.size(20.dp), tint = colors.onBackground)
             Spacer(Modifier.width(10.dp))
             val onTitle = spec.onTitleClick
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -175,8 +176,9 @@ private fun PanelTab(
             .widthIn(max = 160.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
+        NavItemIcon(
             symbol = spec.icon,
+            imageVector = spec.imageVector,
             contentDescription = null,
             modifier = Modifier.size(18.dp),
             tint = if (selected) colors.primary else colors.onSurfaceVariant,
